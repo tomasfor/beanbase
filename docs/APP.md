@@ -25,10 +25,12 @@ The first version should focus on five core areas.
 
 ### A. Coffee Inventory
 - Add new coffee products.
+- Edit a bag's details, origins, status, and photos after it has been added.
 - Create a separate inventory record for each purchased bag, including when buying the same product again.
 - Record roaster, origin, variety and processing method.
 - Record roast date and purchase date.
 - Record bag weight and purchase price.
+- Record purchase date and calculate current-month coffee spending from dated purchases.
 - Track remaining coffee automatically.
 - View active, finished and archived coffee bags.
 

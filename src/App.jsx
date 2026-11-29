@@ -17,7 +17,7 @@ import {
   Package,
   ArrowUpRight,
   Search,
-  MoreHorizontal,
+  Pencil,
   RotateCcw,
   Check,
   X,
@@ -34,6 +34,13 @@ function parseTime(value) {
 function formatSeconds(value) {
   if (!Number.isFinite(value)) return '—'
   return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`
+}
+
+function getLocalDateString(date = new Date()) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
 }
 
 const navItems = [
@@ -81,6 +88,7 @@ function App({ user, onSignOut } = {}) {
   const [equipment, setEquipment] = useState([])
   const [filter, setFilter] = useState('active')
   const [modal, setModal] = useState(null)
+  const [editingCoffee, setEditingCoffee] = useState(null)
   const [backendError, setBackendError] = useState('')
   const [brewSetups, setBrewSetups] = useState(emptyBrewSetups)
 
@@ -133,6 +141,7 @@ function App({ user, onSignOut } = {}) {
             weight: coffee.initialWeightGrams,
             remaining: coffee.initialWeightGrams,
             price: coffee.purchasePrice ?? 0,
+            purchaseDate: coffee.purchaseDate ?? coffee.createdAt?.slice(0, 10) ?? '',
             currency: coffee.currency ?? 'SEK',
             status: coffee.status ?? 'active',
             notes: coffee.notes ?? '',
@@ -170,6 +179,7 @@ function App({ user, onSignOut } = {}) {
           time: formatSeconds(session.brewTimeSeconds),
           grindSetting: session.grinderSetting ?? '',
           rating: session.rating ?? 0,
+          createdAt: session.createdAt,
           date: session.createdAt ? new Date(session.createdAt).toLocaleString() : '',
           notes: session.tastingNotes ?? '',
         }))
@@ -199,8 +209,36 @@ function App({ user, onSignOut } = {}) {
 
   const remaining = coffees.reduce((sum, coffee) => sum + coffee.remaining, 0)
   const consumed = coffees.reduce((sum, coffee) => sum + coffee.weight - coffee.remaining, 0)
-  const avgRating = (sessions.reduce((sum, session) => sum + session.rating, 0) / sessions.length).toFixed(1)
+  const ratedSessions = sessions.filter((session) => Number.isFinite(Number(session.rating)) && Number(session.rating) > 0)
+  const avgRating = ratedSessions.length
+    ? (ratedSessions.reduce((sum, session) => sum + Number(session.rating), 0) / ratedSessions.length).toFixed(1)
+    : '—'
+  const ratingDetail = ratedSessions.length
+    ? `Across ${ratedSessions.length} rated brew${ratedSessions.length === 1 ? '' : 's'}`
+    : 'No rated brews yet'
   const accountInitials = accountName.slice(0, 2).toUpperCase()
+  const currentMonth = getLocalDateString().slice(0, 7)
+  const monthlyPurchases = coffees.filter((coffee) => coffee.purchaseDate?.slice(0, 7) === currentMonth)
+  const spentThisMonth = monthlyPurchases.reduce((sum, coffee) => sum + (Number(coffee.price) || 0), 0)
+  const now = new Date()
+  const daysToShow = now.getDate()
+  const monthlyActivity = Array.from({ length: daysToShow }, (_, index) => {
+    const day = index + 1
+    const date = new Date(now.getFullYear(), now.getMonth(), day)
+    const dateKey = getLocalDateString(date)
+    const daySessions = sessions.filter((session) => {
+      if (!session.createdAt) return false
+      const sessionDate = new Date(session.createdAt)
+      return !Number.isNaN(sessionDate.getTime()) && getLocalDateString(sessionDate) === dateKey
+    })
+    return {
+      day,
+      consumption: daySessions.reduce((sum, session) => sum + (Number(session.dose) || 0), 0),
+      brewCount: daySessions.length,
+    }
+  })
+  const consumedThisMonth = monthlyActivity.reduce((sum, day) => sum + day.consumption, 0)
+  const monthLabel = now.toLocaleString('en-US', { month: 'long', year: 'numeric' })
 
   function updateBrewSetup(method, field, value) {
     setBrewSetups((current) => ({
@@ -306,6 +344,7 @@ function App({ user, onSignOut } = {}) {
         if (uploadErrors.length) {
           throw new Error(`One or more photos could not be uploaded: ${uploadErrors.join('; ')}`)
         }
+
         const photoPaths = uploadResults.map((result) => result.value)
         const result = await dataClient.models.Coffee.create({
           name: coffee.name,
@@ -313,6 +352,7 @@ function App({ user, onSignOut } = {}) {
           processingMethod: coffee.process,
           initialWeightGrams: Number(coffee.weight),
           purchasePrice: Number(coffee.price) || undefined,
+          purchaseDate: coffee.purchaseDate || undefined,
           currency: 'SEK',
           status: 'active',
           notes: coffee.notes,
@@ -370,6 +410,162 @@ function App({ user, onSignOut } = {}) {
         ? 'Coffee was created, but a follow-up step failed'
         : 'Could not save coffee'
       setBackendError(`${errorPrefix}: ${error.message}${cleanupMessage}`)
+      return false
+    }
+  }
+
+  async function updateCoffee(coffee) {
+    setBackendError('')
+    const originalCoffee = coffees.find((item) => item.id === coffee.id)
+    if (!originalCoffee) {
+      setBackendError('Could not edit coffee: this bag is no longer available.')
+      return false
+    }
+
+    const uploadedPaths = []
+    let coffeeRecordUpdated = false
+    try {
+      const origins = coffee.origins
+        .filter((origin) => origin.farm.trim())
+        .map((origin) => ({
+          ...origin,
+          farm: origin.farm.trim(),
+          country: origin.country.trim(),
+          region: origin.region.trim(),
+          sharePercent: origin.sharePercent === '' ? undefined : Number(origin.sharePercent),
+        }))
+      const photoPaths = [...(coffee.retainedImagePaths ?? [])]
+      if (isAmplifyConfigured && dataClient) {
+        const uploadResults = await Promise.allSettled((coffee.photos ?? []).map(async (file) => {
+          const extension = file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg'
+          let uploadedPath = ''
+          const upload = uploadData({
+            path: ({ identityId }) => {
+              uploadedPath = `coffee-bags/${identityId}/${crypto.randomUUID()}.${extension}`
+              return uploadedPath
+            },
+            data: file,
+            options: { contentType: file.type, preventOverwrite: true },
+          })
+          await upload.result
+          uploadedPaths.push(uploadedPath)
+          return uploadedPath
+        }))
+        const uploadErrors = uploadResults
+          .filter((result) => result.status === 'rejected')
+          .map((result) => result.reason.message)
+        if (uploadErrors.length) {
+          throw new Error(`One or more photos could not be uploaded: ${uploadErrors.join('; ')}`)
+        }
+        photoPaths.push(...uploadResults.map((result) => result.value))
+      }
+
+      const images = await Promise.all(photoPaths.map(async (path) => {
+        const imageUrl = await getUrl({ path })
+        return { path, url: imageUrl.url.toString() }
+      }))
+      let updatedOrigins = origins
+
+      if (isAmplifyConfigured && dataClient) {
+        const result = await dataClient.models.Coffee.update({
+          id: String(coffee.id),
+          name: coffee.name,
+          roaster: coffee.roaster,
+          processingMethod: coffee.process,
+          initialWeightGrams: Number(coffee.weight),
+          purchasePrice: Number(coffee.price) || undefined,
+          purchaseDate: coffee.purchaseDate || undefined,
+          currency: coffee.currency ?? 'SEK',
+          status: coffee.status,
+          notes: coffee.notes,
+          imagePaths: photoPaths,
+        })
+        if (result.errors?.length || !result.data) {
+          throw new Error(result.errors?.map((error) => error.message).join('; ') || 'Coffee record was not updated.')
+        }
+        coffeeRecordUpdated = true
+
+        const originsToKeep = new Set(origins.filter((origin) => origin.id).map((origin) => origin.id))
+        const deletedOrigins = await Promise.all(originalCoffee.origins
+          .filter((origin) => !originsToKeep.has(origin.id))
+          .map((origin) => dataClient.models.CoffeeOrigin.delete({ id: String(origin.id) })))
+        const deletionErrors = deletedOrigins.flatMap((originResult) => originResult.errors ?? [])
+        if (deletionErrors.length) {
+          throw new Error(deletionErrors.map((error) => error.message).join('; '))
+        }
+
+        updatedOrigins = await Promise.all(origins.map(async (origin) => {
+          const originResult = origin.id
+            ? await dataClient.models.CoffeeOrigin.update({
+                id: String(origin.id),
+                farm: origin.farm,
+                originCountry: origin.country || undefined,
+                originRegion: origin.region || undefined,
+                sharePercent: origin.sharePercent,
+              })
+            : await dataClient.models.CoffeeOrigin.create({
+                coffeeId: String(coffee.id),
+                farm: origin.farm,
+                originCountry: origin.country || undefined,
+                originRegion: origin.region || undefined,
+                sharePercent: origin.sharePercent,
+              })
+          if (originResult.errors?.length || !originResult.data) {
+            throw new Error(originResult.errors?.map((error) => error.message).join('; ') || 'A farm origin could not be saved.')
+          }
+          return {
+            id: originResult.data.id,
+            farm: originResult.data.farm,
+            country: originResult.data.originCountry ?? '',
+            region: originResult.data.originRegion ?? '',
+            sharePercent: originResult.data.sharePercent,
+          }
+        }))
+      }
+
+      const removedPaths = (originalCoffee.imagePaths ?? [])
+        .filter((path) => !photoPaths.includes(path))
+      if (isAmplifyConfigured && dataClient && removedPaths.length) {
+        const removalResults = await Promise.allSettled(removedPaths.map((path) => remove({ path })))
+        const removalErrors = removalResults
+          .filter((result) => result.status === 'rejected')
+          .map((result) => result.reason.message)
+        if (removalErrors.length) {
+          setBackendError(`Coffee was updated, but some old photos could not be removed: ${removalErrors.join('; ')}`)
+        }
+      }
+
+      const usedWeight = Math.max(0, originalCoffee.weight - originalCoffee.remaining)
+      const updatedCoffee = {
+        ...originalCoffee,
+        name: coffee.name,
+        roaster: coffee.roaster,
+        process: coffee.process,
+        weight: Number(coffee.weight),
+        remaining: Math.max(0, Number(coffee.weight) - usedWeight),
+        price: Number(coffee.price) || 0,
+        purchaseDate: coffee.purchaseDate,
+        status: coffee.status,
+        notes: coffee.notes,
+        imagePaths: photoPaths,
+        images,
+        origins: updatedOrigins,
+      }
+      setCoffees((items) => items.map((item) => item.id === coffee.id ? updatedCoffee : item))
+      setModal(null)
+      setEditingCoffee(null)
+      return true
+    } catch (error) {
+      const cleanupResults = coffeeRecordUpdated
+        ? []
+        : await Promise.allSettled(uploadedPaths.map((path) => remove({ path })))
+      const cleanupErrors = cleanupResults
+        .filter((result) => result.status === 'rejected')
+        .map((result) => result.reason.message)
+      const cleanupMessage = cleanupErrors.length
+        ? ` Photo cleanup failed: ${cleanupErrors.join('; ')}`
+        : ''
+      setBackendError(`${coffeeRecordUpdated ? 'Coffee details were updated, but a related update failed' : 'Could not update coffee'}: ${error.message}${cleanupMessage}`)
       return false
     }
   }
@@ -448,13 +644,28 @@ function App({ user, onSignOut } = {}) {
             sessions={sessions}
             remaining={remaining}
             consumed={consumed}
+            consumedThisMonth={consumedThisMonth}
             avgRating={avgRating}
+            ratingDetail={ratingDetail}
+            spentThisMonth={spentThisMonth}
+            monthlyPurchaseCount={monthlyPurchases.length}
+            monthlyActivity={monthlyActivity}
+            monthLabel={monthLabel}
             onPage={setPage}
             onModal={setModal}
           />
         )}
         {page === 'inventory' && (
-          <Inventory coffees={coffees} filter={filter} setFilter={setFilter} onModal={setModal} />
+          <Inventory
+            coffees={coffees}
+            filter={filter}
+            setFilter={setFilter}
+            onModal={setModal}
+            onEdit={(coffee) => {
+              setEditingCoffee(coffee)
+              setModal('coffee')
+            }}
+          />
         )}
         {page === 'brew' && (
           <Brew coffees={coffees} onSave={saveSession} brewSetups={brewSetups} equipment={equipment} />
@@ -463,7 +674,14 @@ function App({ user, onSignOut } = {}) {
           <Journal sessions={sessions} onModal={setModal} setSessions={setSessions} />
         )}
         {page === 'insights' && (
-          <Insights sessions={sessions} remaining={remaining} consumed={consumed} />
+          <Insights
+            sessions={sessions}
+            coffees={coffees}
+            remaining={remaining}
+            consumed={consumed}
+            currentMonth={currentMonth}
+            monthLabel={monthLabel}
+          />
         )}
         {page === 'settings' && (
           <SettingsPage
@@ -478,7 +696,17 @@ function App({ user, onSignOut } = {}) {
         )}
       </main>
 
-      {modal === 'coffee' && <CoffeeModal onClose={() => setModal(null)} onSave={saveCoffee} />}
+      {modal === 'coffee' && (
+        <CoffeeModal
+          key={editingCoffee?.id ?? 'new'}
+          coffee={editingCoffee}
+          onClose={() => {
+            setModal(null)
+            setEditingCoffee(null)
+          }}
+          onSave={editingCoffee ? updateCoffee : saveCoffee}
+        />
+      )}
       {modal === 'session' && <BrewModal coffees={coffees} brewSetups={brewSetups} equipment={equipment} onClose={() => setModal(null)} onSave={saveSession} />}
     </div>
   )
@@ -498,16 +726,34 @@ function PageHeader({ eyebrow, title, action, onAction }) {
   )
 }
 
-function Dashboard({ coffees, sessions, remaining, consumed, avgRating, onPage, onModal }) {
+function Dashboard({ coffees, sessions, remaining, consumed, consumedThisMonth, avgRating, ratingDetail, spentThisMonth, monthlyPurchaseCount, monthlyActivity, monthLabel, onPage, onModal }) {
+  const maxConsumption = Math.max(...monthlyActivity.map((day) => day.consumption), 1)
+  const maxBrewCount = Math.max(...monthlyActivity.map((day) => day.brewCount), 1)
+
   return (
     <>
       <PageHeader eyebrow="Sunday, November 29" title="Good morning, Alex" action="Log a brew" onAction={() => onModal('session')} />
 
       <section className="stats-grid">
         <StatCard label="Coffee remaining" value={`${remaining} g`} detail={`${coffees.filter((c) => c.status === 'active').length} active bags`} accent="sage" />
-        <StatCard label="Coffee consumed" value={`${consumed} g`} detail="+42 g this month" accent="clay" />
-        <StatCard label="Average rating" value={avgRating} detail="Across 12 brews" accent="gold" />
-        <StatCard label="Spent this month" value="806 kr" detail="3 coffee purchases" accent="blue" />
+        <StatCard
+          label="Coffee consumed"
+          value={`${consumed} g`}
+          detail={consumedThisMonth ? `+${consumedThisMonth} g this month` : 'No coffee consumed this month'}
+          accent="clay"
+        />
+        <StatCard label="Average rating" value={avgRating} detail={ratingDetail} accent="gold" />
+        <StatCard
+          label="Spent this month"
+          value={new Intl.NumberFormat('sv-SE', {
+            style: 'currency',
+            currency: 'SEK',
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 2,
+          }).format(spentThisMonth)}
+          detail={monthlyPurchaseCount === 0 ? 'No coffee purchases this month' : `${monthlyPurchaseCount} coffee purchase${monthlyPurchaseCount === 1 ? '' : 's'}`}
+          accent="blue"
+        />
       </section>
 
       <div className="dashboard-grid">
@@ -543,16 +789,24 @@ function Dashboard({ coffees, sessions, remaining, consumed, avgRating, onPage, 
 
       <section className="panel monthly-panel">
         <div className="panel-header">
-          <div><p className="panel-kicker">NOVEMBER 2026</p><h2>Brew activity</h2></div>
+          <div><p className="panel-kicker">{monthLabel}</p><h2>Brew activity</h2></div>
           <div className="legend"><span><i className="dot consumption" /> Consumption</span><span><i className="dot brews" /> Brew count</span></div>
         </div>
         <div className="chart">
-          {[38, 52, 44, 66, 48, 72, 58, 82, 64, 76, 54, 88].map((height, index) => (
-            <div className="bar-column" key={index}>
-              <div className="bar" style={{ height: `${height}%` }} />
-              {index % 2 === 0 && <span>{index + 18}</span>}
-            </div>
-          ))}
+          {!monthlyActivity.some((day) => day.consumption || day.brewCount) && <p className="chart-empty">No brews recorded this month</p>}
+          {monthlyActivity.map((day, index) => {
+            const consumptionHeight = day.consumption ? Math.max(day.consumption / maxConsumption * 100, 4) : 0
+            const brewHeight = day.brewCount ? Math.max(day.brewCount / maxBrewCount * 100, 4) : 0
+            return (
+              <div className="bar-column" key={day.day}>
+                <div className="bar-pair">
+                  <div className="bar consumption-bar" style={{ height: `${consumptionHeight}%` }} title={`${day.consumption} g consumed`} />
+                  <div className="bar brews-bar" style={{ height: `${brewHeight}%` }} title={`${day.brewCount} brews`} />
+                </div>
+                {(index % 4 === 0 || index === monthlyActivity.length - 1) && <span>{day.day}</span>}
+              </div>
+            )
+          })}
         </div>
       </section>
     </>
@@ -596,7 +850,7 @@ function CoffeeRow({ coffee }) {
   )
 }
 
-function Inventory({ coffees, filter, setFilter, onModal }) {
+function Inventory({ coffees, filter, setFilter, onModal, onEdit }) {
   const visible = coffees.filter((coffee) => filter === 'all' || coffee.status === filter)
   return (
     <>
@@ -622,7 +876,7 @@ function Inventory({ coffees, filter, setFilter, onModal }) {
                 : <div className="large-bag" style={{ '--bag-color': coffee.id === 1 ? '#7f9a82' : coffee.id === 2 ? '#c59b70' : '#9dafaa' }}>
                     <div className="bag-label"><Coffee size={15} /><span>{coffee.roaster}</span></div>
                   </div>}
-              <button className="icon-button"><MoreHorizontal size={18} /></button>
+              <button className="icon-button" onClick={() => onEdit(coffee)} aria-label={`Edit ${coffee.name}`} title="Edit coffee bag"><Pencil size={16} /></button>
             </div>
             <div className="coffee-card-body">
               <p>{coffee.roaster}</p>
@@ -691,6 +945,7 @@ function BrewForm({ coffees, onSave, brewSetups, equipment, compact = false }) {
         : '',
       rating,
       date: 'Just now',
+      createdAt: new Date().toISOString(),
       notes,
     })
   }
@@ -801,7 +1056,7 @@ function Journal({ sessions, onModal, setSessions }) {
   )
 }
 
-function Insights({ sessions, remaining, consumed }) {
+function Insights({ sessions, coffees, remaining, consumed, currentMonth, monthLabel }) {
   const methodRatings = useMemo(() => {
     const methods = {}
     sessions.forEach((session) => {
@@ -811,6 +1066,57 @@ function Insights({ sessions, remaining, consumed }) {
     })
     return Object.entries(methods).map(([name, data]) => ({ name, rating: (data.total / data.count).toFixed(1), count: data.count }))
   }, [sessions])
+  const purchaseBreakdown = useMemo(() => {
+    const monthlyCoffees = coffees.filter((coffee) => coffee.purchaseDate?.slice(0, 7) === currentMonth)
+    const byOrigin = new Map()
+    const colors = ['#879b80', '#c8a77b', '#9faeaa', '#b08d9b', '#d2ad71', '#8c9fba']
+
+    for (const coffee of monthlyCoffees) {
+      const price = Number(coffee.price) || 0
+      const origins = coffee.origins?.length ? coffee.origins : [{ country: 'Unknown origin' }]
+      const specifiedTotal = origins.reduce((sum, origin) => sum + (Number(origin.sharePercent) || 0), 0)
+      const missingCount = origins.filter((origin) => origin.sharePercent == null || origin.sharePercent === '').length
+      const remainingShare = Math.max(0, 100 - specifiedTotal)
+      const originWeights = origins.map((origin) => {
+        if (origin.sharePercent != null && origin.sharePercent !== '') {
+          return Number(origin.sharePercent) || 0
+        }
+        return missingCount ? remainingShare / missingCount : 0
+      })
+      const totalWeight = originWeights.reduce((sum, weight) => sum + weight, 0)
+      origins.forEach((origin, index) => {
+        const country = origin.country?.trim() || 'Unknown origin'
+        const amount = totalWeight
+          ? price * originWeights[index] / totalWeight
+          : price / origins.length
+        byOrigin.set(country, (byOrigin.get(country) ?? 0) + amount)
+      })
+    }
+
+    const total = monthlyCoffees.reduce((sum, coffee) => sum + (Number(coffee.price) || 0), 0)
+    const items = [...byOrigin.entries()]
+      .map(([country, amount]) => ({ country, amount }))
+      .sort((left, right) => right.amount - left.amount)
+      .map((item, index) => ({ ...item, color: colors[index % colors.length] }))
+    const segments = items.reduce((result, item) => {
+      const start = result.offset
+      result.offset += total ? item.amount / total * 100 : 0
+      result.parts.push(`${item.color} ${start}% ${result.offset}%`)
+      return result
+    }, { offset: 0, parts: [] }).parts
+
+    return {
+      total,
+      items,
+      background: total ? `conic-gradient(${segments.join(', ')})` : '#eeece4',
+    }
+  }, [coffees, currentMonth])
+  const formatCurrency = (amount) => new Intl.NumberFormat('sv-SE', {
+    style: 'currency',
+    currency: 'SEK',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  }).format(amount)
 
   return (
     <>
@@ -836,11 +1142,19 @@ function Insights({ sessions, remaining, consumed }) {
         <section className="panel spend-panel">
           <div className="panel-header"><div><p className="panel-kicker">PURCHASES</p><h2>Monthly spend</h2></div></div>
           <div className="donut-wrap">
-            <div className="donut"><div><strong>806 kr</strong><span>November</span></div></div>
+            <div className="donut" style={{ background: purchaseBreakdown.background }}>
+              <div><strong>{formatCurrency(purchaseBreakdown.total)}</strong><span>{monthLabel}</span></div>
+            </div>
             <div className="spend-legend">
-              <div><i style={{ background: '#879b80' }} /><span>Ethiopia</span><strong>269 kr</strong></div>
-              <div><i style={{ background: '#c8a77b' }} /><span>Colombia</span><strong>235 kr</strong></div>
-              <div><i style={{ background: '#9faeaa' }} /><span>Kenya</span><strong>302 kr</strong></div>
+              {purchaseBreakdown.items.length
+                ? purchaseBreakdown.items.map((item) => (
+                    <div key={item.country}>
+                      <i style={{ background: item.color }} />
+                      <span>{item.country}</span>
+                      <strong>{formatCurrency(item.amount)}</strong>
+                    </div>
+                  ))
+                : <p>No coffee purchases this month</p>}
             </div>
           </div>
         </section>
@@ -958,20 +1272,32 @@ function SettingsPage({
   )
 }
 
-function CoffeeModal({ onClose, onSave }) {
-  const [photos, setPhotos] = useState([])
+function CoffeeModal({ coffee, onClose, onSave }) {
+  const [photos, setPhotos] = useState(() => (coffee?.images ?? []).map((image) => ({
+    path: image.path,
+    preview: image.url,
+  })))
   const [photoError, setPhotoError] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const photoPreviews = useRef(new Set())
-  const [form, setForm] = useState({
-    name: '',
-    roaster: '',
-    process: 'Washed',
-    weight: 250,
-    price: '',
-    notes: '',
-    origins: [{ farm: '', country: '', region: '', sharePercent: '' }],
-  })
+  const [form, setForm] = useState(() => ({
+    name: coffee?.name ?? '',
+    roaster: coffee?.roaster ?? '',
+    process: coffee?.process ?? 'Washed',
+    weight: coffee?.weight ?? 250,
+    price: coffee?.price || '',
+    purchaseDate: coffee?.purchaseDate ?? getLocalDateString(),
+    status: coffee?.status ?? 'active',
+    notes: coffee?.notes ?? '',
+    origins: coffee?.origins?.length
+      ? coffee.origins.map((origin) => ({
+          ...origin,
+          country: origin.country ?? '',
+          region: origin.region ?? '',
+          sharePercent: origin.sharePercent ?? '',
+        }))
+      : [{ farm: '', country: '', region: '', sharePercent: '' }],
+  }))
   const hasInvalidShare = form.origins.some((origin) =>
     origin.sharePercent !== '' && (!Number.isFinite(Number(origin.sharePercent)) || Number(origin.sharePercent) < 0 || Number(origin.sharePercent) > 100)
   )
@@ -1008,7 +1334,7 @@ function CoffeeModal({ onClose, onSave }) {
 
   function removePhoto(index) {
     const preview = photos[index]?.preview
-    if (preview) {
+    if (preview && photos[index]?.file) {
       URL.revokeObjectURL(preview)
       photoPreviews.current.delete(preview)
     }
@@ -1043,7 +1369,15 @@ function CoffeeModal({ onClose, onSave }) {
     event.preventDefault()
     if (hasInvalidShare || isSaving) return
     setIsSaving(true)
-    Promise.resolve(onSave({ ...form, photos: photos.map((photo) => photo.file) }))
+    Promise.resolve(onSave({
+      ...form,
+      ...(coffee ? {
+        id: coffee.id,
+        currency: coffee.currency,
+        retainedImagePaths: photos.filter((photo) => photo.path).map((photo) => photo.path),
+      } : {}),
+      photos: photos.filter((photo) => photo.file).map((photo) => photo.file),
+    }))
       .then((saved) => {
         if (!saved) setIsSaving(false)
       })
@@ -1052,7 +1386,7 @@ function CoffeeModal({ onClose, onSave }) {
     <div className="modal-backdrop" onMouseDown={(e) => !isSaving && e.target === e.currentTarget && onClose()}>
       <form className="modal panel coffee-modal" onSubmit={submit}>
         <div className="modal-header">
-          <div><p className="panel-kicker">INVENTORY</p><h2>Add coffee bag</h2><p className="modal-description">Add the coffee details and where it was grown.</p></div>
+          <div><p className="panel-kicker">INVENTORY</p><h2>{coffee ? 'Edit coffee bag' : 'Add coffee bag'}</h2><p className="modal-description">{coffee ? 'Update the bag details, origins, and photos.' : 'Add the coffee details and where it was grown.'}</p></div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close" disabled={isSaving}><X size={18} /></button>
         </div>
         <div className="form-grid modal-grid">
@@ -1061,6 +1395,8 @@ function CoffeeModal({ onClose, onSave }) {
           <label><span>Process</span><div className="select-wrap"><select value={form.process} onChange={(e) => setForm({ ...form, process: e.target.value })}><option>Washed</option><option>Natural</option><option>Honey</option></select><ChevronDown size={15} /></div></label>
           <label><span>Bag weight</span><div className="input-unit"><input type="number" min="1" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} /><span>g</span></div></label>
           <label><span>Purchase price</span><div className="input-unit"><input type="number" min="0" step="0.01" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} /><span>kr</span></div></label>
+          <label><span>Purchase date</span><input type="date" value={form.purchaseDate} onChange={(event) => setForm({ ...form, purchaseDate: event.target.value })} /></label>
+          {coffee && <label><span>Status</span><div className="select-wrap"><select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}><option value="active">Active</option><option value="finished">Finished</option><option value="archived">Archived</option></select><ChevronDown size={15} /></div></label>}
         </div>
         <section className="origin-form-section">
           <div className="origin-section-heading">
@@ -1104,7 +1440,7 @@ function CoffeeModal({ onClose, onSave }) {
           {!isAmplifyConfigured && <p className="photo-help">Photo uploads are available when the Amplify backend is connected.</p>}
         </section>
         <label className="coffee-notes"><span>Notes <small>Optional</small></span><textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Tasting notes, variety, or anything else to remember..." /></label>
-        <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={hasInvalidShare || isSaving}>{isSaving ? 'Saving…' : <><Plus size={17} />Add coffee bag</>}</button></div>
+        <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={hasInvalidShare || isSaving}>{isSaving ? 'Saving…' : <>{coffee ? <Check size={17} /> : <Plus size={17} />}{coffee ? 'Save changes' : 'Add coffee bag'}</>}</button></div>
       </form>
     </div>
   )
