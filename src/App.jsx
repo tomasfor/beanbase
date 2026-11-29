@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
   BarChart3,
@@ -24,6 +24,7 @@ import {
 } from 'lucide-react'
 import { coffees as initialCoffees, sessions as initialSessions } from './data'
 import { dataClient, isAmplifyConfigured } from './amplify'
+import { getUrl, remove, uploadData } from 'aws-amplify/storage'
 
 function parseTime(value) {
   const [minutes = 0, seconds = 0] = String(value).split(':').map(Number)
@@ -43,6 +44,26 @@ const navItems = [
   { id: 'insights', label: 'Insights', icon: BarChart3 },
 ]
 
+const emptyBrewSetup = {
+  id: null,
+  brewingMethod: '',
+  grinderId: '',
+  brewerId: '',
+  kettleId: '',
+  scaleId: '',
+  waterType: '',
+}
+
+const brewingMethods = ['Siphon', 'Drip coffee']
+const equipmentTypes = ['Grinder', 'Brewer', 'Kettle', 'Scale', 'Other']
+
+function emptyBrewSetups() {
+  return Object.fromEntries(brewingMethods.map((method) => [method, {
+    ...emptyBrewSetup,
+    brewingMethod: method,
+  }]))
+}
+
 function Rating({ value, small = false }) {
   return (
     <div className={`rating ${small ? 'rating-small' : ''}`}>
@@ -53,12 +74,15 @@ function Rating({ value, small = false }) {
 }
 
 function App({ user, onSignOut } = {}) {
+  const accountName = user?.signInDetails?.loginId ?? user?.username ?? 'Personal account'
   const [page, setPage] = useState('dashboard')
   const [coffees, setCoffees] = useState(initialCoffees)
   const [sessions, setSessions] = useState(initialSessions)
+  const [equipment, setEquipment] = useState([])
   const [filter, setFilter] = useState('active')
   const [modal, setModal] = useState(null)
   const [backendError, setBackendError] = useState('')
+  const [brewSetups, setBrewSetups] = useState(emptyBrewSetups)
 
   useEffect(() => {
     if (!isAmplifyConfigured || !dataClient) return
@@ -66,28 +90,72 @@ function App({ user, onSignOut } = {}) {
     let active = true
     async function loadRecords() {
       try {
-        const [coffeeResult, sessionResult] = await Promise.all([
+        const [coffeeResult, originResult, sessionResult, equipmentResult, setupResult] = await Promise.all([
           dataClient.models.Coffee.list({ limit: 1000 }),
+          dataClient.models.CoffeeOrigin.list({ limit: 1000 }),
           dataClient.models.BrewingSession.list({ limit: 1000 }),
+          dataClient.models.Equipment.list({ limit: 1000 }),
+          dataClient.models.DefaultBrewSetup.list({ limit: 1000 }),
         ])
-        const errors = [...(coffeeResult.errors ?? []), ...(sessionResult.errors ?? [])]
+        const errors = [
+          ...(coffeeResult.errors ?? []),
+          ...(originResult.errors ?? []),
+          ...(sessionResult.errors ?? []),
+          ...(equipmentResult.errors ?? []),
+          ...(setupResult.errors ?? []),
+        ]
         if (errors.length) throw new Error(errors.map((error) => error.message).join('; '))
 
-        const loadedCoffees = (coffeeResult.data ?? []).map((coffee) => ({
-          id: coffee.id,
-          name: coffee.name,
-          roaster: coffee.roaster,
-          origin: coffee.originCountry ?? '',
-          region: coffee.originRegion ?? '',
-          process: coffee.processingMethod ?? 'Unknown',
-          roastLevel: coffee.roastLevel ?? 'Light',
-          weight: coffee.initialWeightGrams,
-          remaining: coffee.initialWeightGrams,
-          price: coffee.purchasePrice ?? 0,
-          currency: coffee.currency ?? 'SEK',
-          status: coffee.status ?? 'active',
-          notes: coffee.notes ?? '',
+        const originsByCoffeeId = new Map()
+        for (const origin of originResult.data ?? []) {
+          const origins = originsByCoffeeId.get(origin.coffeeId) ?? []
+          origins.push({
+            id: origin.id,
+            farm: origin.farm,
+            country: origin.originCountry ?? '',
+            region: origin.originRegion ?? '',
+            sharePercent: origin.sharePercent,
+          })
+          originsByCoffeeId.set(origin.coffeeId, origins)
+        }
+        const loadedCoffees = await Promise.all((coffeeResult.data ?? []).map(async (coffee) => {
+          const imagePaths = coffee.imagePaths ?? []
+          const images = await Promise.all(imagePaths.map(async (path) => {
+            const result = await getUrl({ path, options: { validateObjectExistence: true } })
+            return { path, url: result.url.toString() }
+          }))
+          return {
+            id: coffee.id,
+            name: coffee.name,
+            roaster: coffee.roaster,
+            process: coffee.processingMethod ?? 'Unknown',
+            roastLevel: coffee.roastLevel ?? 'Light',
+            weight: coffee.initialWeightGrams,
+            remaining: coffee.initialWeightGrams,
+            price: coffee.purchasePrice ?? 0,
+            currency: coffee.currency ?? 'SEK',
+            status: coffee.status ?? 'active',
+            notes: coffee.notes ?? '',
+            imagePaths,
+            images,
+            origins: originsByCoffeeId.get(coffee.id) ?? [],
+          }
         }))
+        const loadedEquipment = equipmentResult.data ?? []
+        const loadedSetups = Object.fromEntries(
+          brewingMethods.map((method) => {
+            const setup = setupResult.data?.find((record) => record.brewingMethod === method)
+            return [method, setup ? {
+              id: setup.id,
+              brewingMethod: method,
+              grinderId: setup.grinderId ?? '',
+              brewerId: setup.brewerId ?? '',
+              kettleId: setup.kettleId ?? '',
+              scaleId: setup.scaleId ?? '',
+              waterType: setup.waterType ?? '',
+            } : { ...emptyBrewSetup, brewingMethod: method }]
+          }),
+        )
         const coffeeById = new Map(loadedCoffees.map((coffee) => [String(coffee.id), coffee]))
         const loadedSessions = (sessionResult.data ?? []).map((session) => ({
           id: session.id,
@@ -100,9 +168,9 @@ function App({ user, onSignOut } = {}) {
             ? `1:${(session.waterAmountGrams / session.coffeeDoseGrams).toFixed(1)}`
             : '—',
           time: formatSeconds(session.brewTimeSeconds),
+          grindSetting: session.grinderSetting ?? '',
           rating: session.rating ?? 0,
           date: session.createdAt ? new Date(session.createdAt).toLocaleString() : '',
-          temp: session.waterTemperatureCelsius ?? 0,
           notes: session.tastingNotes ?? '',
         }))
 
@@ -117,6 +185,8 @@ function App({ user, onSignOut } = {}) {
             ),
           })))
           setSessions(loadedSessions)
+          setEquipment(loadedEquipment)
+          setBrewSetups(loadedSetups)
         }
       } catch (error) {
         if (active) setBackendError(`Could not load BeanBase data: ${error.message}`)
@@ -125,45 +195,181 @@ function App({ user, onSignOut } = {}) {
 
     loadRecords()
     return () => { active = false }
-  }, [])
+  }, [accountName])
 
   const remaining = coffees.reduce((sum, coffee) => sum + coffee.remaining, 0)
   const consumed = coffees.reduce((sum, coffee) => sum + coffee.weight - coffee.remaining, 0)
   const avgRating = (sessions.reduce((sum, session) => sum + session.rating, 0) / sessions.length).toFixed(1)
-  const accountName = user?.signInDetails?.loginId ?? user?.username ?? 'Personal account'
   const accountInitials = accountName.slice(0, 2).toUpperCase()
+
+  function updateBrewSetup(method, field, value) {
+    setBrewSetups((current) => ({
+      ...current,
+      [method]: { ...current[method], [field]: value },
+    }))
+  }
+
+  async function saveBrewSetup(method) {
+    setBackendError('')
+    if (!dataClient || !isAmplifyConfigured) {
+      setBackendError('Connect an Amplify backend to save the default brew setup.')
+      return false
+    }
+
+    try {
+      const brewSetup = brewSetups[method]
+      const input = {
+        brewingMethod: method,
+        grinderId: brewSetup.grinderId || null,
+        brewerId: brewSetup.brewerId || null,
+        kettleId: brewSetup.kettleId || null,
+        scaleId: brewSetup.scaleId || null,
+        waterType: brewSetup.waterType.trim() || null,
+      }
+      const result = brewSetup.id
+        ? await dataClient.models.DefaultBrewSetup.update({ id: brewSetup.id, ...input })
+        : await dataClient.models.DefaultBrewSetup.create(input)
+      if (result.errors?.length || !result.data) {
+        throw new Error(result.errors?.map((error) => error.message).join('; ') || 'Default setup was not saved.')
+      }
+      setBrewSetups((current) => ({
+        ...current,
+        [method]: { ...current[method], id: result.data.id },
+      }))
+      return true
+    } catch (error) {
+      setBackendError(`Could not save default brew setup: ${error.message}`)
+      return false
+    }
+  }
+
+  async function addEquipment(input) {
+    setBackendError('')
+    if (!dataClient || !isAmplifyConfigured) {
+      setBackendError('Connect an Amplify backend before adding equipment.')
+      return false
+    }
+    try {
+      const result = await dataClient.models.Equipment.create({
+        name: input.name.trim(),
+        equipmentType: input.equipmentType,
+        grindSettingType: input.equipmentType === 'Grinder' ? input.grindSettingType : undefined,
+      })
+      if (result.errors?.length || !result.data) {
+        throw new Error(result.errors?.map((error) => error.message).join('; ') || 'Equipment was not saved.')
+      }
+      setEquipment((items) => [...items, result.data])
+      return true
+    } catch (error) {
+      setBackendError(`Could not add equipment: ${error.message}`)
+      return false
+    }
+  }
 
   async function saveCoffee(coffee) {
     setBackendError('')
+    const uploadedPaths = []
+    let coffeeRecordCreated = false
     try {
-      let savedCoffee = { ...coffee, id: Date.now() }
+      const origins = (coffee.origins ?? [])
+        .filter((origin) => origin.farm.trim())
+        .map((origin) => ({
+          ...origin,
+          farm: origin.farm.trim(),
+          country: origin.country.trim(),
+          region: origin.region.trim(),
+          sharePercent: origin.sharePercent === '' ? undefined : Number(origin.sharePercent),
+        }))
+      let savedCoffee = { ...coffee, origins, id: Date.now(), images: [] }
       if (isAmplifyConfigured && dataClient) {
+        const uploadResults = await Promise.allSettled((coffee.photos ?? []).map(async (file) => {
+          const extension = file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg'
+          let uploadedPath = ''
+          const upload = uploadData({
+            path: ({ identityId }) => {
+              uploadedPath = `coffee-bags/${identityId}/${crypto.randomUUID()}.${extension}`
+              return uploadedPath
+            },
+            data: file,
+            options: {
+              contentType: file.type,
+              preventOverwrite: true,
+            },
+          })
+          await upload.result
+          uploadedPaths.push(uploadedPath)
+          return uploadedPath
+        }))
+        const uploadErrors = uploadResults
+          .filter((result) => result.status === 'rejected')
+          .map((result) => result.reason.message)
+        if (uploadErrors.length) {
+          throw new Error(`One or more photos could not be uploaded: ${uploadErrors.join('; ')}`)
+        }
+        const photoPaths = uploadResults.map((result) => result.value)
         const result = await dataClient.models.Coffee.create({
           name: coffee.name,
           roaster: coffee.roaster,
-          originCountry: coffee.origin,
-          originRegion: coffee.region,
           processingMethod: coffee.process,
           initialWeightGrams: Number(coffee.weight),
           purchasePrice: Number(coffee.price) || undefined,
           currency: 'SEK',
           status: 'active',
           notes: coffee.notes,
+          imagePaths: photoPaths,
         })
         if (result.errors?.length || !result.data) {
           throw new Error(result.errors?.map((error) => error.message).join('; ') || 'Coffee record was not created.')
         }
+        coffeeRecordCreated = true
         savedCoffee = {
           ...coffee,
           id: result.data.id,
           weight: result.data.initialWeightGrams,
+          imagePaths: photoPaths,
+          images: await Promise.all(photoPaths.map(async (path) => {
+            const imageUrl = await getUrl({ path })
+            return { path, url: imageUrl.url.toString() }
+          })),
         }
+        const originResults = await Promise.all(origins.map((origin) =>
+          dataClient.models.CoffeeOrigin.create({
+            coffeeId: result.data.id,
+            farm: origin.farm,
+            originCountry: origin.country || undefined,
+            originRegion: origin.region || undefined,
+            sharePercent: origin.sharePercent,
+          })
+        ))
+        const originErrors = originResults.flatMap((originResult) => originResult.errors ?? [])
+        if (originErrors.length) {
+          throw new Error(`One or more farms could not be saved: ${originErrors.map((error) => error.message).join('; ')}`)
+        }
+        savedCoffee.origins = originResults.flatMap((originResult) => originResult.data ? [{
+          id: originResult.data.id,
+          farm: originResult.data.farm,
+          country: originResult.data.originCountry ?? '',
+          region: originResult.data.originRegion ?? '',
+          sharePercent: originResult.data.sharePercent,
+        }] : [])
       }
       setCoffees((items) => [{ ...savedCoffee, remaining: Number(savedCoffee.weight), status: 'active' }, ...items])
       setModal(null)
       return true
     } catch (error) {
-      setBackendError(`Could not save coffee: ${error.message}`)
+      const cleanupResults = coffeeRecordCreated
+        ? []
+        : await Promise.allSettled(uploadedPaths.map((path) => remove({ path })))
+      const cleanupErrors = cleanupResults
+        .filter((result) => result.status === 'rejected')
+        .map((result) => result.reason.message)
+      const cleanupMessage = cleanupErrors.length
+        ? ` Photo cleanup failed: ${cleanupErrors.join('; ')}`
+        : ''
+      const errorPrefix = coffeeRecordCreated
+        ? 'Coffee was created, but a follow-up step failed'
+        : 'Could not save coffee'
+      setBackendError(`${errorPrefix}: ${error.message}${cleanupMessage}`)
       return false
     }
   }
@@ -178,7 +384,7 @@ function App({ user, onSignOut } = {}) {
           coffeeDoseGrams: Number(session.dose),
           brewingMethod: session.method,
           waterAmountGrams: Number(session.water),
-          waterTemperatureCelsius: Number(session.temp),
+          grinderSetting: session.grindSetting,
           brewTimeSeconds: parseTime(session.time),
           rating: Number(session.rating),
           tastingNotes: session.notes,
@@ -251,7 +457,7 @@ function App({ user, onSignOut } = {}) {
           <Inventory coffees={coffees} filter={filter} setFilter={setFilter} onModal={setModal} />
         )}
         {page === 'brew' && (
-          <Brew coffees={coffees} onSave={saveSession} />
+          <Brew coffees={coffees} onSave={saveSession} brewSetups={brewSetups} equipment={equipment} />
         )}
         {page === 'journal' && (
           <Journal sessions={sessions} onModal={setModal} setSessions={setSessions} />
@@ -259,11 +465,21 @@ function App({ user, onSignOut } = {}) {
         {page === 'insights' && (
           <Insights sessions={sessions} remaining={remaining} consumed={consumed} />
         )}
-        {page === 'settings' && <SettingsPage user={user} onSignOut={onSignOut} />}
+        {page === 'settings' && (
+          <SettingsPage
+            user={user}
+            onSignOut={onSignOut}
+            brewSetups={brewSetups}
+            equipment={equipment}
+            onBrewSetupChange={updateBrewSetup}
+            onSaveBrewSetup={saveBrewSetup}
+            onAddEquipment={addEquipment}
+          />
+        )}
       </main>
 
       {modal === 'coffee' && <CoffeeModal onClose={() => setModal(null)} onSave={saveCoffee} />}
-      {modal === 'session' && <BrewModal coffees={coffees} onClose={() => setModal(null)} onSave={saveSession} />}
+      {modal === 'session' && <BrewModal coffees={coffees} brewSetups={brewSetups} equipment={equipment} onClose={() => setModal(null)} onSave={saveSession} />}
     </div>
   )
 }
@@ -359,11 +575,18 @@ function CoffeeRow({ coffee }) {
   return (
     <div className="coffee-row">
       <div className="coffee-bag" style={{ '--bag-color': coffee.id === 1 ? '#8da58a' : coffee.id === 2 ? '#c69a70' : '#a9b7b0' }}>
-        <span>{coffee.roastLevel[0]}</span>
+        {coffee.images?.[0]?.url
+          ? <img src={coffee.images[0].url} alt={`${coffee.name} coffee bag`} />
+          : <span>{coffee.roastLevel[0]}</span>}
       </div>
       <div className="coffee-info">
         <div className="coffee-name-line"><strong>{coffee.name}</strong><span>{coffee.roaster}</span></div>
-        <div className="coffee-meta"><span>{coffee.origin}</span><i /><span>{coffee.process}</span></div>
+        <div className="coffee-meta"><span>{coffee.process}</span></div>
+        {coffee.origins?.length > 0 && (
+          <div className="coffee-farms">
+            {coffee.origins.map((origin) => [origin.farm, origin.region, origin.country].filter(Boolean).join(', ')).join(' · ')}
+          </div>
+        )}
       </div>
       <div className="coffee-remaining">
         <div className="remaining-line"><strong>{coffee.remaining} g</strong><span>{percent}%</span></div>
@@ -392,15 +615,28 @@ function Inventory({ coffees, filter, setFilter, onModal }) {
         {visible.map((coffee) => (
           <article className="coffee-card" key={coffee.id}>
             <div className="coffee-card-top">
-              <div className="large-bag" style={{ '--bag-color': coffee.id === 1 ? '#7f9a82' : coffee.id === 2 ? '#c59b70' : '#9dafaa' }}>
-                <div className="bag-label"><Coffee size={15} /><span>{coffee.roaster}</span></div>
-              </div>
+              {coffee.images?.length
+                ? <div className={`coffee-photo-gallery ${coffee.images.length === 2 ? 'has-two' : ''} ${coffee.images.length > 2 ? 'has-many' : ''}`}>
+                    {coffee.images.map((image, index) => <img src={image.url} alt={`${coffee.name} bag photo ${index + 1}`} key={image.path} />)}
+                  </div>
+                : <div className="large-bag" style={{ '--bag-color': coffee.id === 1 ? '#7f9a82' : coffee.id === 2 ? '#c59b70' : '#9dafaa' }}>
+                    <div className="bag-label"><Coffee size={15} /><span>{coffee.roaster}</span></div>
+                  </div>}
               <button className="icon-button"><MoreHorizontal size={18} /></button>
             </div>
             <div className="coffee-card-body">
               <p>{coffee.roaster}</p>
               <h3>{coffee.name}</h3>
-              <div className="tag-row"><span>{coffee.origin}</span><span>{coffee.process}</span></div>
+              <div className="tag-row"><span>{coffee.process}</span></div>
+              {coffee.origins?.length > 0 && (
+                <div className="coffee-card-origins">
+                  {coffee.origins.map((origin) => (
+                    <span key={origin.id ?? `${origin.farm}-${origin.region}`}>
+                      {[origin.farm, origin.region, origin.country].filter(Boolean).join(', ')}{origin.sharePercent != null ? ` · ${origin.sharePercent}%` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
               <div className="card-progress">
                 <div><span>Remaining</span><strong>{coffee.remaining} g</strong></div>
                 <div className="progress"><div style={{ width: `${(coffee.remaining / coffee.weight) * 100}%` }} /></div>
@@ -414,24 +650,28 @@ function Inventory({ coffees, filter, setFilter, onModal }) {
   )
 }
 
-function Brew({ coffees, onSave }) {
+function Brew({ coffees, onSave, brewSetups, equipment }) {
   return (
     <>
       <PageHeader eyebrow="New session" title="Record a brew" />
-      <BrewForm coffees={coffees} onSave={onSave} />
+      <BrewForm coffees={coffees} onSave={onSave} brewSetups={brewSetups} equipment={equipment} />
     </>
   )
 }
 
-function BrewForm({ coffees, onSave, compact = false }) {
+function BrewForm({ coffees, onSave, brewSetups, equipment, compact = false }) {
   const [coffeeId, setCoffeeId] = useState(String(coffees[0]?.id || ''))
   const [dose, setDose] = useState('18')
   const [water, setWater] = useState('300')
   const [time, setTime] = useState('03:12')
-  const [temperature, setTemperature] = useState('94')
+  const [grindSetting, setGrindSetting] = useState('')
   const [notes, setNotes] = useState('')
   const [rating, setRating] = useState(8)
-  const [method, setMethod] = useState('V60')
+  const [method, setMethod] = useState('Drip coffee')
+  const brewSetup = brewSetups[method] ?? emptyBrewSetup
+  const grinder = equipment.find((item) => item.id === brewSetup.grinderId)
+  const isClickGrinder = grinder?.grindSettingType === 'clicks'
+  const selectedEquipment = (id) => equipment.find((item) => item.id === id)?.name || 'Not set'
   const ratio = dose && water ? `1:${(Number(water) / Number(dose)).toFixed(1)}` : '—'
 
   function submit(event) {
@@ -446,9 +686,11 @@ function BrewForm({ coffees, onSave, compact = false }) {
       water: Number(water),
       ratio,
       time,
+      grindSetting: grindSetting && grinder
+        ? isClickGrinder ? `${grindSetting} clicks` : `${Number(grindSetting).toFixed(1)} dial`
+        : '',
       rating,
       date: 'Just now',
-      temp: Number(temperature),
       notes,
     })
   }
@@ -465,7 +707,7 @@ function BrewForm({ coffees, onSave, compact = false }) {
           </label>
           <label>BREWING METHOD
             <div className="method-options">
-              {['V60', 'AeroPress', 'Espresso', 'French Press'].map((item) => (
+              {brewingMethods.map((item) => (
                 <button type="button" key={item} className={method === item ? 'active' : ''} onClick={() => setMethod(item)}>{item}</button>
               ))}
             </div>
@@ -484,8 +726,20 @@ function BrewForm({ coffees, onSave, compact = false }) {
             <label><Timer size={16} /> BREW TIME
               <div className="input-unit"><input value={time} onChange={(event) => setTime(event.target.value)} /><span>mm:ss</span></div>
             </label>
-            <label><Scale size={16} /> TEMPERATURE
-              <div className="input-unit"><input type="number" value={temperature} onChange={(event) => setTemperature(event.target.value)} /><span>°C</span></div>
+            <label><Scale size={16} /> GRIND SIZE
+              <div className="input-unit">
+                <input
+                  type={grinder ? 'number' : 'text'}
+                  min={isClickGrinder ? '1' : '0'}
+                  max={isClickGrinder ? undefined : '9'}
+                  step={isClickGrinder ? '1' : '0.1'}
+                  disabled={!grinder}
+                  value={grindSetting}
+                  onChange={(event) => setGrindSetting(event.target.value)}
+                  placeholder={!grinder ? 'Set a default grinder first' : isClickGrinder ? 'e.g. 24' : 'e.g. 3.5'}
+                />
+                <span>{!grinder ? '—' : isClickGrinder ? 'clicks' : '0.0–9.0'}</span>
+              </div>
             </label>
           </div>
           <div className="ratio-banner"><span>Coffee-to-water ratio</span><strong>{ratio}</strong></div>
@@ -508,11 +762,11 @@ function BrewForm({ coffees, onSave, compact = false }) {
         <p className="panel-kicker">CURRENT SETUP</p>
         <h2>Brewing setup</h2>
         <div className="setup-list">
-          <div><span>Grinder</span><strong>Comandante C40</strong></div>
-          <div><span>Brewer</span><strong>Hario V60 02</strong></div>
-          <div><span>Kettle</span><strong>Fellow Stagg EKG</strong></div>
-          <div><span>Scale</span><strong>Acaia Pearl</strong></div>
-          <div><span>Water</span><strong>Filter 2:1</strong></div>
+          <div><span>Grinder</span><strong>{selectedEquipment(brewSetup.grinderId)}{grinder ? ` · ${isClickGrinder ? 'clicks' : '0.0–9.0 dial'}` : ''}</strong></div>
+          <div><span>Brewer</span><strong>{selectedEquipment(brewSetup.brewerId)}</strong></div>
+          <div><span>Kettle</span><strong>{selectedEquipment(brewSetup.kettleId)}</strong></div>
+          <div><span>Scale</span><strong>{selectedEquipment(brewSetup.scaleId)}</strong></div>
+          <div><span>Water</span><strong>{brewSetup.waterType || 'Not set'}</strong></div>
         </div>
         <button className="primary-button full" type="submit"><Check size={17} />Save brew</button>
         {!compact && <button className="secondary-button full" type="button"><Archive size={16} />Save as recipe</button>}
@@ -537,7 +791,7 @@ function Journal({ sessions, onModal, setSessions }) {
             <div className="journal-date"><strong>{session.date.split(',')[0]}</strong><span>{session.date.includes(',') ? session.date.split(',')[1].trim() : ''}</span></div>
             <div className="journal-method"><Coffee size={17} /><span>{session.method}</span></div>
             <div className="journal-coffee"><strong>{session.coffee}</strong><span>{session.ratio} · {session.dose} g coffee</span></div>
-            <div className="journal-params"><span><Timer size={14} /> {session.time}</span><span><Droplets size={14} /> {session.water} g</span></div>
+            <div className="journal-params"><span><Timer size={14} /> {session.time}</span><span><Droplets size={14} /> {session.water} g</span>{session.grindSetting && <span>Grind {session.grindSetting}</span>}</div>
             <Rating value={session.rating} />
             <button className="icon-button" title="Duplicate session" onClick={() => setSessions((items) => [{ ...session, id: Date.now(), date: 'Just now' }, ...items])}><RotateCcw size={16} /></button>
           </article>
@@ -595,23 +849,104 @@ function Insights({ sessions, remaining, consumed }) {
   )
 }
 
-function SettingsPage({ user, onSignOut }) {
+function SettingsPage({
+  user,
+  onSignOut,
+  brewSetups,
+  equipment,
+  onBrewSetupChange,
+  onSaveBrewSetup,
+  onAddEquipment,
+}) {
   const accountName = user?.signInDetails?.loginId ?? user?.username ?? 'Local preview'
+  const [selectedMethod, setSelectedMethod] = useState(brewingMethods[0])
+  const [newEquipment, setNewEquipment] = useState({
+    name: '',
+    equipmentType: 'Grinder',
+    grindSettingType: 'clicks',
+  })
+  const brewSetup = brewSetups[selectedMethod] ?? { ...emptyBrewSetup, brewingMethod: selectedMethod }
+
+  function updateSetup(field, value) {
+    onBrewSetupChange(selectedMethod, field, value)
+  }
+
+  async function submitEquipment(event) {
+    event.preventDefault()
+    const saved = await onAddEquipment(newEquipment)
+    if (saved) setNewEquipment({ name: '', equipmentType: 'Grinder', grindSettingType: 'clicks' })
+  }
+
+  function equipmentSelect(field, label, type) {
+    const options = equipment.filter((item) => item.equipmentType === type)
+    return (
+      <label>{label}
+        <div className="select-wrap"><select
+          value={brewSetup[field]}
+          onChange={(event) => updateSetup(field, event.target.value)}
+        >
+          <option value="">Not set</option>
+          {options.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select><ChevronDown size={15} /></div>
+      </label>
+    )
+  }
+
   return (
     <>
       <PageHeader eyebrow="Preferences" title="Settings" />
       <div className="settings-layout">
         <section className="panel settings-panel">
-          <h2>Default brew setup</h2>
-          <p>These defaults prefill new brewing sessions.</p>
-          <div className="settings-grid">
-            {['Grinder', 'Brewer', 'Kettle', 'Scale', 'Water type'].map((label) => (
-              <label key={label}>{label.toUpperCase()}<div className="select-wrap"><select defaultValue={label === 'Grinder' ? 'Comandante C40' : label === 'Brewer' ? 'Hario V60 02' : label === 'Kettle' ? 'Fellow Stagg EKG' : label === 'Scale' ? 'Acaia Pearl' : 'Filtered'}>
-                <option>{label === 'Grinder' ? 'Comandante C40' : label === 'Brewer' ? 'Hario V60 02' : label === 'Kettle' ? 'Fellow Stagg EKG' : label === 'Scale' ? 'Acaia Pearl' : 'Filtered'}</option>
-              </select><ChevronDown size={15} /></div></label>
+          <h2>Default setup by brew method</h2>
+          <p>Each brewing method has its own optional equipment and grinder settings.</p>
+          <div className="segmented setup-method-tabs">
+            {brewingMethods.map((method) => (
+              <button
+                type="button"
+                key={method}
+                className={selectedMethod === method ? 'active' : ''}
+                onClick={() => setSelectedMethod(method)}
+              >
+                {method}
+              </button>
             ))}
           </div>
-          <button className="primary-button"><Check size={17} />Save changes</button>
+          <div className="settings-grid">
+            {equipmentSelect('grinderId', 'GRINDER', 'Grinder')}
+            {equipmentSelect('brewerId', 'BREWER', 'Brewer')}
+            {equipmentSelect('kettleId', 'KETTLE', 'Kettle')}
+            {equipmentSelect('scaleId', 'SCALE', 'Scale')}
+            <label>WATER TYPE
+              <input value={brewSetup.waterType} onChange={(event) => updateSetup('waterType', event.target.value)} placeholder="Not set" />
+            </label>
+          </div>
+          <button className="primary-button" type="button" onClick={() => onSaveBrewSetup(selectedMethod)}>
+            <Check size={17} />Save default setup
+          </button>
+          <p className="setup-save-note">This only changes the {selectedMethod} setup. The selected grinder controls its grind size unit.</p>
+          <form className="add-equipment-form" onSubmit={submitEquipment}>
+            <h3>Add equipment</h3>
+            <div className="settings-grid">
+              <label>EQUIPMENT NAME
+                <input required value={newEquipment.name} onChange={(event) => setNewEquipment({ ...newEquipment, name: event.target.value })} placeholder="e.g. Comandante C40" />
+              </label>
+              <label>TYPE
+                <div className="select-wrap"><select value={newEquipment.equipmentType} onChange={(event) => setNewEquipment({ ...newEquipment, equipmentType: event.target.value })}>
+                  {equipmentTypes.map((type) => <option key={type}>{type}</option>)}
+                </select><ChevronDown size={15} /></div>
+              </label>
+              {newEquipment.equipmentType === 'Grinder' && (
+                <label>GRIND SIZE UNIT
+                  <div className="select-wrap"><select value={newEquipment.grindSettingType} onChange={(event) => setNewEquipment({ ...newEquipment, grindSettingType: event.target.value })}>
+                    <option value="clicks">Clicks</option>
+                    <option value="dial">0.0–9.0 dial</option>
+                  </select><ChevronDown size={15} /></div>
+                </label>
+              )}
+            </div>
+            <button className="secondary-button" type="submit" disabled={!isAmplifyConfigured}><Plus size={16} />Add equipment</button>
+            {!isAmplifyConfigured && <p className="setup-save-note">Connect Amplify to add equipment and save this setup to your account.</p>}
+          </form>
         </section>
         <section className="panel settings-panel">
           <h2>Account</h2>
@@ -624,37 +959,163 @@ function SettingsPage({ user, onSignOut }) {
 }
 
 function CoffeeModal({ onClose, onSave }) {
-  const [form, setForm] = useState({ name: '', roaster: '', origin: '', region: '', process: 'Washed', weight: 250, price: '', notes: '' })
+  const [photos, setPhotos] = useState([])
+  const [photoError, setPhotoError] = useState('')
+  const [isSaving, setIsSaving] = useState(false)
+  const photoPreviews = useRef(new Set())
+  const [form, setForm] = useState({
+    name: '',
+    roaster: '',
+    process: 'Washed',
+    weight: 250,
+    price: '',
+    notes: '',
+    origins: [{ farm: '', country: '', region: '', sharePercent: '' }],
+  })
+  const hasInvalidShare = form.origins.some((origin) =>
+    origin.sharePercent !== '' && (!Number.isFinite(Number(origin.sharePercent)) || Number(origin.sharePercent) < 0 || Number(origin.sharePercent) > 100)
+  )
+
+  useEffect(() => () => {
+    photoPreviews.current.forEach((preview) => URL.revokeObjectURL(preview))
+  }, [])
+
+  function selectPhotos(event) {
+    setPhotoError('')
+    const selected = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    if (photos.length + selected.length > 5) {
+      setPhotoError('Choose up to five coffee bag photos.')
+      return
+    }
+    const invalidType = selected.find((file) => !file.type.startsWith('image/'))
+    if (invalidType) {
+      setPhotoError('Only image files can be uploaded.')
+      return
+    }
+    const oversized = selected.find((file) => file.size > 10 * 1024 * 1024)
+    if (oversized) {
+      setPhotoError('Each photo must be 10 MB or smaller.')
+      return
+    }
+    const newPhotos = selected.map((file) => {
+      const preview = URL.createObjectURL(file)
+      photoPreviews.current.add(preview)
+      return { file, preview }
+    })
+    setPhotos((current) => [...current, ...newPhotos])
+  }
+
+  function removePhoto(index) {
+    const preview = photos[index]?.preview
+    if (preview) {
+      URL.revokeObjectURL(preview)
+      photoPreviews.current.delete(preview)
+    }
+    setPhotos((current) => current.filter((_, photoIndex) => photoIndex !== index))
+    setPhotoError('')
+  }
+
+  function updateOrigin(index, field, value) {
+    setForm((current) => ({
+      ...current,
+      origins: current.origins.map((origin, originIndex) =>
+        originIndex === index ? { ...origin, [field]: value } : origin
+      ),
+    }))
+  }
+
+  function addOrigin() {
+    setForm((current) => ({
+      ...current,
+      origins: [...current.origins, { farm: '', country: '', region: '', sharePercent: '' }],
+    }))
+  }
+
+  function removeOrigin(index) {
+    setForm((current) => ({
+      ...current,
+      origins: current.origins.filter((_, originIndex) => originIndex !== index),
+    }))
+  }
+
   function submit(event) {
     event.preventDefault()
-    onSave(form)
+    if (hasInvalidShare || isSaving) return
+    setIsSaving(true)
+    Promise.resolve(onSave({ ...form, photos: photos.map((photo) => photo.file) }))
+      .then((saved) => {
+        if (!saved) setIsSaving(false)
+      })
   }
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <form className="modal panel" onSubmit={submit}>
-        <div className="modal-header"><div><p className="panel-kicker">INVENTORY</p><h2>Add coffee bag</h2></div><button type="button" className="icon-button" onClick={onClose}><X size={18} /></button></div>
-        <div className="form-grid modal-grid">
-          <label>COFFEE NAME<input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Konga" /></label>
-          <label>ROASTER<input required value={form.roaster} onChange={(e) => setForm({ ...form, roaster: e.target.value })} placeholder="Roaster name" /></label>
-          <label>ORIGIN<input value={form.origin} onChange={(e) => setForm({ ...form, origin: e.target.value })} placeholder="Country" /></label>
-          <label>REGION<input value={form.region} onChange={(e) => setForm({ ...form, region: e.target.value })} placeholder="Region" /></label>
-          <label>PROCESS<select value={form.process} onChange={(e) => setForm({ ...form, process: e.target.value })}><option>Washed</option><option>Natural</option><option>Honey</option></select></label>
-          <label>BAG WEIGHT<div className="input-unit"><input type="number" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} /><span>g</span></div></label>
-          <label>PURCHASE PRICE<div className="input-unit"><input type="number" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} /><span>kr</span></div></label>
+    <div className="modal-backdrop" onMouseDown={(e) => !isSaving && e.target === e.currentTarget && onClose()}>
+      <form className="modal panel coffee-modal" onSubmit={submit}>
+        <div className="modal-header">
+          <div><p className="panel-kicker">INVENTORY</p><h2>Add coffee bag</h2><p className="modal-description">Add the coffee details and where it was grown.</p></div>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="Close" disabled={isSaving}><X size={18} /></button>
         </div>
-        <label>NOTES<textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Tasting notes, farm, variety..." /></label>
-        <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit"><Plus size={17} />Add coffee</button></div>
+        <div className="form-grid modal-grid">
+          <label><span>Coffee name <b>*</b></span><input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Konga" /></label>
+          <label><span>Roaster <b>*</b></span><input required value={form.roaster} onChange={(e) => setForm({ ...form, roaster: e.target.value })} placeholder="Roaster name" /></label>
+          <label><span>Process</span><div className="select-wrap"><select value={form.process} onChange={(e) => setForm({ ...form, process: e.target.value })}><option>Washed</option><option>Natural</option><option>Honey</option></select><ChevronDown size={15} /></div></label>
+          <label><span>Bag weight</span><div className="input-unit"><input type="number" min="1" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} /><span>g</span></div></label>
+          <label><span>Purchase price</span><div className="input-unit"><input type="number" min="0" step="0.01" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} /><span>kr</span></div></label>
+        </div>
+        <section className="origin-form-section">
+          <div className="origin-section-heading">
+            <div><h3>Farms / origins</h3><span>Add one or more farms; blend shares are optional.</span></div>
+            <button type="button" className="secondary-button" onClick={addOrigin}><Plus size={15} />Add farm</button>
+          </div>
+          {form.origins.map((origin, index) => (
+            <div className="origin-entry" key={index}>
+              <div className="origin-entry-title"><span>Farm {String(index + 1).padStart(2, '0')}</span>{form.origins.length > 1 && <button type="button" className="icon-button origin-remove" onClick={() => removeOrigin(index)} aria-label={`Remove farm ${index + 1}`}><X size={15} /></button>}</div>
+              <label><span>Farm name</span><input value={origin.farm} onChange={(event) => updateOrigin(index, 'farm', event.target.value)} placeholder="e.g. La Esperanza" /></label>
+              <label><span>Region</span><input value={origin.region} onChange={(event) => updateOrigin(index, 'region', event.target.value)} placeholder="Optional" /></label>
+              <label><span>Country</span><input value={origin.country} onChange={(event) => updateOrigin(index, 'country', event.target.value)} placeholder="Optional" /></label>
+              <label><span>Share</span><div className="input-unit"><input type="number" min="0" max="100" step="0.1" value={origin.sharePercent} onChange={(event) => updateOrigin(index, 'sharePercent', event.target.value)} placeholder="Optional" /><span>%</span></div></label>
+            </div>
+          ))}
+          {hasInvalidShare && (
+            <p className="origin-validation" role="alert">Farm share must be between 0 and 100%.</p>
+          )}
+        </section>
+        <section className="coffee-photos">
+          <div className="origin-section-heading">
+            <div><h3>Bag photos <span className="optional-label">Optional · up to 5</span></h3><span>Take or choose photos of the coffee bag.</span></div>
+          </div>
+          {photos.length > 0 && (
+            <div className="photo-preview-grid">
+              {photos.map((photo, index) => (
+                <div className="photo-preview" key={photo.preview}>
+                  <img src={photo.preview} alt={`Selected coffee bag photo ${index + 1}`} />
+                  <button type="button" className="icon-button" onClick={() => removePhoto(index)} aria-label={`Remove photo ${index + 1}`}><X size={15} /></button>
+                </div>
+              ))}
+            </div>
+          )}
+          {photos.length < 5 && (
+            <label className="photo-upload-button">
+              <span><Plus size={16} />{photos.length ? 'Add another photo' : 'Add photos'}</span>
+              <input type="file" accept="image/*" capture="environment" multiple onChange={selectPhotos} disabled={!isAmplifyConfigured} />
+            </label>
+          )}
+          {photoError && <p className="origin-validation" role="alert">{photoError}</p>}
+          {!isAmplifyConfigured && <p className="photo-help">Photo uploads are available when the Amplify backend is connected.</p>}
+        </section>
+        <label className="coffee-notes"><span>Notes <small>Optional</small></span><textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Tasting notes, variety, or anything else to remember..." /></label>
+        <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose} disabled={isSaving}>Cancel</button><button className="primary-button" type="submit" disabled={hasInvalidShare || isSaving}>{isSaving ? 'Saving…' : <><Plus size={17} />Add coffee bag</>}</button></div>
       </form>
     </div>
   )
 }
 
-function BrewModal({ coffees, onClose, onSave }) {
+function BrewModal({ coffees, brewSetups, equipment, onClose, onSave }) {
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal brew-modal">
         <div className="modal-header"><div><p className="panel-kicker">BREWING JOURNAL</p><h2>Log a brew</h2></div><button type="button" className="icon-button" onClick={onClose}><X size={18} /></button></div>
-        <BrewForm coffees={coffees} onSave={onSave} compact />
+        <BrewForm coffees={coffees} onSave={onSave} brewSetups={brewSetups} equipment={equipment} compact />
       </div>
     </div>
   )

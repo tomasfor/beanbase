@@ -1,8 +1,9 @@
 # BeanBase Amplify setup
 
-BeanBase uses Amplify Gen 2 for Cognito authentication and Amplify Data for the
-AppSync/DynamoDB API. Data models use owner authorization; client-side filtering
-is not used as an access-control mechanism.
+BeanBase uses Amplify Gen 2 for Cognito authentication, Amplify Data for the
+AppSync/DynamoDB API, and Amplify Storage for coffee-bag photos. Data models and
+photo objects are owner/identity scoped; client-side filtering is not used as
+an access-control mechanism.
 
 ## Provision a development backend
 
@@ -50,14 +51,25 @@ does not persist changes.
 
 ## Data and access notes
 
-- `amplify/data/resource.ts` defines Coffee, BrewingSession, Recipe, Equipment,
-  BrewingSessionEquipment, and DefaultBrewSetup.
+- `amplify/data/resource.ts` defines Coffee, CoffeeOrigin, BrewingSession,
+  Recipe, Equipment, BrewingSessionEquipment, and DefaultBrewSetup.
 - Every model has an owner authorization rule and the API defaults to Cognito
   user-pool authorization.
 - Remaining inventory shown in the app is calculated from bag weight minus
   recorded brew doses, rather than a second client-side database update.
-- Recipe and equipment models are defined, but their management screens and
-  recipe-based brew flow are not connected yet.
+- Equipment can be added in Settings and assigned to separate Siphon and Drip
+  coffee default setups. The selected grinder's setting type controls that
+  method's grind-size input.
+- Coffee bags can have multiple related farm origins. Farm shares are optional.
+- Each coffee bag can have up to five photos, with a 10 MB per-photo limit.
+  Photos are stored privately in S3 under the signed-in user's identity and
+  their storage paths are saved on the Coffee record.
+- Restart `npm run sandbox` after changing the data or storage resources so
+  `amplify_outputs.json` reflects the current backend. Existing environments
+  must deploy the updated schema and storage permissions before photo uploads
+  will work.
+- An unset per-method default setup stays empty; the app does not seed defaults.
+- Recipe management and recipe-based brew flow are not connected yet.
 
 Use separate AWS environments for development and production. Review the
 generated backend and authorization behavior in the target environment before

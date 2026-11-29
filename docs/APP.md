@@ -77,14 +77,12 @@ The application should use a relational data model.
 
 ### Coffee
 Represents one individually tracked purchased bag. Buying the same coffee product again creates another Coffee record, so each bag has its own weight, purchase details and status. Product details such as roaster and origin may therefore be repeated across bags.
+Origin details are recorded as one or more CoffeeOrigin records per bag.
 
 Fields:
 - id
 - name
 - roaster
-- origin_country
-- origin_region
-- farm
 - variety
 - processing_method
 - roast_level
@@ -97,6 +95,17 @@ Fields:
 - status
 - notes
 - image_url
+
+### CoffeeOrigin
+Represents one farm or origin contributing to a coffee bag.
+
+Fields:
+- id
+- coffee_id
+- farm
+- origin_country (optional)
+- origin_region (optional)
+- share_percent (optional)
 
 ### BrewingSession
 Represents one individual coffee brewing event.

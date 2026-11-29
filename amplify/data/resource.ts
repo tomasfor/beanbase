@@ -5,9 +5,6 @@ const schema = a.schema({
     .model({
       name: a.string().required(),
       roaster: a.string().required(),
-      originCountry: a.string(),
-      originRegion: a.string(),
-      farm: a.string(),
       variety: a.string(),
       processingMethod: a.string(),
       roastLevel: a.string(),
@@ -18,8 +15,20 @@ const schema = a.schema({
       currency: a.string(),
       status: a.enum(['active', 'finished', 'archived']),
       notes: a.string(),
-      imageUrl: a.url(),
+      imagePaths: a.string().array(),
       brewingSessions: a.hasMany('BrewingSession', 'coffeeId'),
+      origins: a.hasMany('CoffeeOrigin', 'coffeeId'),
+    })
+    .authorization((allow) => [allow.owner()]),
+
+  CoffeeOrigin: a
+    .model({
+      coffeeId: a.id().required(),
+      coffee: a.belongsTo('Coffee', 'coffeeId'),
+      farm: a.string().required(),
+      originCountry: a.string(),
+      originRegion: a.string(),
+      sharePercent: a.float(),
     })
     .authorization((allow) => [allow.owner()]),
 
@@ -33,7 +42,6 @@ const schema = a.schema({
       brewingMethod: a.string().required(),
       grinderSetting: a.string(),
       waterAmountGrams: a.float(),
-      waterTemperatureCelsius: a.float(),
       waterType: a.string(),
       brewTimeSeconds: a.integer(),
       rating: a.integer(),
@@ -52,6 +60,7 @@ const schema = a.schema({
       name: a.string().required(),
       manufacturer: a.string(),
       equipmentType: a.enum(['Grinder', 'Brewer', 'Kettle', 'Scale', 'Other']),
+      grindSettingType: a.enum(['clicks', 'dial']),
       model: a.string(),
       notes: a.string(),
       sessionLinks: a.hasMany('BrewingSessionEquipment', 'equipmentId'),
@@ -73,7 +82,6 @@ const schema = a.schema({
       brewingMethod: a.string().required(),
       coffeeDoseGrams: a.float(),
       waterAmountGrams: a.float(),
-      waterTemperatureCelsius: a.float(),
       grinderSetting: a.string(),
       brewTimeSeconds: a.integer(),
       instructions: a.string(),
@@ -84,6 +92,7 @@ const schema = a.schema({
 
   DefaultBrewSetup: a
     .model({
+      brewingMethod: a.string(),
       grinderId: a.id(),
       brewerId: a.id(),
       kettleId: a.id(),
