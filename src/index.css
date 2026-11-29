@@ -181,6 +181,7 @@ textarea { height:76px;padding:10px;resize:vertical; }
 .modal-header { display:flex;justify-content:space-between;margin-bottom:18px }.modal-header h2{font-size:18px}.modal-grid{grid-template-columns:repeat(2,1fr)}.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 .brew-modal { width:min(920px,calc(100vw - 40px));padding:16px }.brew-modal .modal-header{margin:0 4px 10px}.brew-modal .brew-layout{grid-template-columns:minmax(0,1fr) 240px}.brew-modal .brew-main{max-height:calc(100vh - 150px);overflow:auto}.brew-modal .compact{padding:0}
 .empty-state { grid-column:1/-1;height:220px;border:1px dashed #dedbd1;border-radius:9px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#9a988e }.empty-state h3{margin:10px 0 3px;color:#68695f}.empty-state p{margin:0;font-size:11px}
+.error-banner { margin: 0 0 16px; padding: 11px 14px; border: 1px solid #dfb9ad; border-radius: 7px; background: #fff3ef; color: #854d3d; font-size: 12px; }
 
 @media (max-width: 1050px) {
   .app-shell { grid-template-columns:74px minmax(0,1fr); }.sidebar{width:74px;padding:28px 12px 18px}.brand{padding:0 8px}.brand span,.nav-item span,.profile-copy,.profile svg{display:none}.nav-item{justify-content:center}.profile{grid-template-columns:36px}.main{grid-column:2;padding:32px 24px}.inventory-grid{grid-template-columns:repeat(2,1fr)}.journal-row{grid-template-columns:80px 90px 1fr 120px 50px 34px}

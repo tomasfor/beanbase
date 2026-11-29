@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   Archive,
   BarChart3,
@@ -23,6 +23,17 @@ import {
   X,
 } from 'lucide-react'
 import { coffees as initialCoffees, sessions as initialSessions } from './data'
+import { dataClient, isAmplifyConfigured } from './amplify'
+
+function parseTime(value) {
+  const [minutes = 0, seconds = 0] = String(value).split(':').map(Number)
+  return minutes * 60 + seconds
+}
+
+function formatSeconds(value) {
+  if (!Number.isFinite(value)) return '—'
+  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`
+}
 
 const navItems = [
   { id: 'dashboard', label: 'Dashboard', icon: Grid2X2 },
@@ -41,31 +52,155 @@ function Rating({ value, small = false }) {
   )
 }
 
-function App() {
+function App({ user, onSignOut } = {}) {
   const [page, setPage] = useState('dashboard')
   const [coffees, setCoffees] = useState(initialCoffees)
   const [sessions, setSessions] = useState(initialSessions)
   const [filter, setFilter] = useState('active')
   const [modal, setModal] = useState(null)
+  const [backendError, setBackendError] = useState('')
+
+  useEffect(() => {
+    if (!isAmplifyConfigured || !dataClient) return
+
+    let active = true
+    async function loadRecords() {
+      try {
+        const [coffeeResult, sessionResult] = await Promise.all([
+          dataClient.models.Coffee.list({ limit: 1000 }),
+          dataClient.models.BrewingSession.list({ limit: 1000 }),
+        ])
+        const errors = [...(coffeeResult.errors ?? []), ...(sessionResult.errors ?? [])]
+        if (errors.length) throw new Error(errors.map((error) => error.message).join('; '))
+
+        const loadedCoffees = (coffeeResult.data ?? []).map((coffee) => ({
+          id: coffee.id,
+          name: coffee.name,
+          roaster: coffee.roaster,
+          origin: coffee.originCountry ?? '',
+          region: coffee.originRegion ?? '',
+          process: coffee.processingMethod ?? 'Unknown',
+          roastLevel: coffee.roastLevel ?? 'Light',
+          weight: coffee.initialWeightGrams,
+          remaining: coffee.initialWeightGrams,
+          price: coffee.purchasePrice ?? 0,
+          currency: coffee.currency ?? 'SEK',
+          status: coffee.status ?? 'active',
+          notes: coffee.notes ?? '',
+        }))
+        const coffeeById = new Map(loadedCoffees.map((coffee) => [String(coffee.id), coffee]))
+        const loadedSessions = (sessionResult.data ?? []).map((session) => ({
+          id: session.id,
+          coffeeId: session.coffeeId,
+          coffee: coffeeById.get(String(session.coffeeId))?.name ?? 'Unknown coffee',
+          method: session.brewingMethod,
+          dose: session.coffeeDoseGrams,
+          water: session.waterAmountGrams ?? 0,
+          ratio: session.waterAmountGrams
+            ? `1:${(session.waterAmountGrams / session.coffeeDoseGrams).toFixed(1)}`
+            : '—',
+          time: formatSeconds(session.brewTimeSeconds),
+          rating: session.rating ?? 0,
+          date: session.createdAt ? new Date(session.createdAt).toLocaleString() : '',
+          temp: session.waterTemperatureCelsius ?? 0,
+          notes: session.tastingNotes ?? '',
+        }))
+
+        if (active) {
+          setCoffees(loadedCoffees.map((coffee) => ({
+            ...coffee,
+            remaining: Math.max(
+              0,
+              coffee.weight - loadedSessions
+                .filter((session) => String(session.coffeeId) === String(coffee.id))
+                .reduce((sum, session) => sum + session.dose, 0),
+            ),
+          })))
+          setSessions(loadedSessions)
+        }
+      } catch (error) {
+        if (active) setBackendError(`Could not load BeanBase data: ${error.message}`)
+      }
+    }
+
+    loadRecords()
+    return () => { active = false }
+  }, [])
 
   const remaining = coffees.reduce((sum, coffee) => sum + coffee.remaining, 0)
   const consumed = coffees.reduce((sum, coffee) => sum + coffee.weight - coffee.remaining, 0)
   const avgRating = (sessions.reduce((sum, session) => sum + session.rating, 0) / sessions.length).toFixed(1)
+  const accountName = user?.signInDetails?.loginId ?? user?.username ?? 'Personal account'
+  const accountInitials = accountName.slice(0, 2).toUpperCase()
 
-  function saveCoffee(coffee) {
-    setCoffees((items) => [{ ...coffee, id: Date.now(), remaining: Number(coffee.weight), status: 'active' }, ...items])
-    setModal(null)
+  async function saveCoffee(coffee) {
+    setBackendError('')
+    try {
+      let savedCoffee = { ...coffee, id: Date.now() }
+      if (isAmplifyConfigured && dataClient) {
+        const result = await dataClient.models.Coffee.create({
+          name: coffee.name,
+          roaster: coffee.roaster,
+          originCountry: coffee.origin,
+          originRegion: coffee.region,
+          processingMethod: coffee.process,
+          initialWeightGrams: Number(coffee.weight),
+          purchasePrice: Number(coffee.price) || undefined,
+          currency: 'SEK',
+          status: 'active',
+          notes: coffee.notes,
+        })
+        if (result.errors?.length || !result.data) {
+          throw new Error(result.errors?.map((error) => error.message).join('; ') || 'Coffee record was not created.')
+        }
+        savedCoffee = {
+          ...coffee,
+          id: result.data.id,
+          weight: result.data.initialWeightGrams,
+        }
+      }
+      setCoffees((items) => [{ ...savedCoffee, remaining: Number(savedCoffee.weight), status: 'active' }, ...items])
+      setModal(null)
+      return true
+    } catch (error) {
+      setBackendError(`Could not save coffee: ${error.message}`)
+      return false
+    }
   }
 
-  function saveSession(session) {
-    setSessions((items) => [session, ...items])
-    setCoffees((items) => items.map((coffee) =>
-      coffee.id === Number(session.coffeeId)
-        ? { ...coffee, remaining: Math.max(0, coffee.remaining - Number(session.dose)) }
-        : coffee
-    ))
-    setModal(null)
-    setPage('journal')
+  async function saveSession(session) {
+    setBackendError('')
+    try {
+      let savedSession = session
+      if (isAmplifyConfigured && dataClient) {
+        const result = await dataClient.models.BrewingSession.create({
+          coffeeId: String(session.coffeeId),
+          coffeeDoseGrams: Number(session.dose),
+          brewingMethod: session.method,
+          waterAmountGrams: Number(session.water),
+          waterTemperatureCelsius: Number(session.temp),
+          brewTimeSeconds: parseTime(session.time),
+          rating: Number(session.rating),
+          tastingNotes: session.notes,
+        })
+        if (result.errors?.length || !result.data) {
+          throw new Error(result.errors?.map((error) => error.message).join('; ') || 'Brew session was not saved.')
+        }
+        savedSession = { ...session, id: result.data.id, createdAt: result.data.createdAt }
+      }
+      setSessions((items) => [savedSession, ...items])
+      setCoffees((items) => items.map((coffee) =>
+        String(coffee.id) === String(session.coffeeId)
+          ? { ...coffee, remaining: Math.max(0, coffee.remaining - Number(session.dose)) }
+          : coffee
+      ))
+      setModal(null)
+      setPage('journal')
+      return true
+    } catch (error) {
+      setBackendError(`Could not save brew: ${error.message}`)
+      return false
+    }
   }
 
   return (
@@ -92,14 +227,15 @@ function App() {
             <Settings size={18} strokeWidth={1.8} /><span>Settings</span>
           </button>
           <button className="profile">
-            <div className="avatar">AM</div>
-            <div className="profile-copy"><strong>Alex Morgan</strong><span>Personal account</span></div>
+            <div className="avatar">{accountInitials}</div>
+            <div className="profile-copy"><strong>{accountName}</strong><span>Personal account</span></div>
             <ChevronRight size={16} />
           </button>
         </div>
       </aside>
 
       <main className="main">
+        {backendError && <div className="error-banner" role="alert">{backendError}</div>}
         {page === 'dashboard' && (
           <Dashboard
             coffees={coffees}
@@ -115,15 +251,15 @@ function App() {
           <Inventory coffees={coffees} filter={filter} setFilter={setFilter} onModal={setModal} />
         )}
         {page === 'brew' && (
-          <Brew coffees={coffees} onSave={saveSession} onModal={setModal} />
+          <Brew coffees={coffees} onSave={saveSession} />
         )}
         {page === 'journal' && (
-          <Journal sessions={sessions} coffees={coffees} onModal={setModal} setSessions={setSessions} />
+          <Journal sessions={sessions} onModal={setModal} setSessions={setSessions} />
         )}
         {page === 'insights' && (
-          <Insights coffees={coffees} sessions={sessions} remaining={remaining} consumed={consumed} />
+          <Insights sessions={sessions} remaining={remaining} consumed={consumed} />
         )}
-        {page === 'settings' && <SettingsPage />}
+        {page === 'settings' && <SettingsPage user={user} onSignOut={onSignOut} />}
       </main>
 
       {modal === 'coffee' && <CoffeeModal onClose={() => setModal(null)} onSave={saveCoffee} />}
@@ -155,7 +291,7 @@ function Dashboard({ coffees, sessions, remaining, consumed, avgRating, onPage, 
         <StatCard label="Coffee remaining" value={`${remaining} g`} detail={`${coffees.filter((c) => c.status === 'active').length} active bags`} accent="sage" />
         <StatCard label="Coffee consumed" value={`${consumed} g`} detail="+42 g this month" accent="clay" />
         <StatCard label="Average rating" value={avgRating} detail="Across 12 brews" accent="gold" />
-        <StatCard label="Spent this month" value="€68" detail="3 coffee purchases" accent="blue" />
+        <StatCard label="Spent this month" value="806 kr" detail="3 coffee purchases" accent="blue" />
       </section>
 
       <div className="dashboard-grid">
@@ -291,26 +427,29 @@ function BrewForm({ coffees, onSave, compact = false }) {
   const [coffeeId, setCoffeeId] = useState(String(coffees[0]?.id || ''))
   const [dose, setDose] = useState('18')
   const [water, setWater] = useState('300')
+  const [time, setTime] = useState('03:12')
+  const [temperature, setTemperature] = useState('94')
+  const [notes, setNotes] = useState('')
   const [rating, setRating] = useState(8)
   const [method, setMethod] = useState('V60')
   const ratio = dose && water ? `1:${(Number(water) / Number(dose)).toFixed(1)}` : '—'
 
   function submit(event) {
     event.preventDefault()
-    const coffee = coffees.find((item) => item.id === Number(coffeeId))
+    const coffee = coffees.find((item) => String(item.id) === String(coffeeId))
     onSave({
       id: Date.now(),
-      coffeeId: Number(coffeeId),
+      coffeeId,
       coffee: coffee?.name || 'Coffee',
       method,
       dose: Number(dose),
       water: Number(water),
       ratio,
-      time: '3:12',
+      time,
       rating,
       date: 'Just now',
-      temp: 94,
-      notes: 'New brewing session',
+      temp: Number(temperature),
+      notes,
     })
   }
 
@@ -343,10 +482,10 @@ function BrewForm({ coffees, onSave, compact = false }) {
               <div className="input-unit"><input type="number" value={water} onChange={(e) => setWater(e.target.value)} /><span>g</span></div>
             </label>
             <label><Timer size={16} /> BREW TIME
-              <div className="input-unit"><input defaultValue="03:12" /><span>mm:ss</span></div>
+              <div className="input-unit"><input value={time} onChange={(event) => setTime(event.target.value)} /><span>mm:ss</span></div>
             </label>
             <label><Scale size={16} /> TEMPERATURE
-              <div className="input-unit"><input defaultValue="94" /><span>°C</span></div>
+              <div className="input-unit"><input type="number" value={temperature} onChange={(event) => setTemperature(event.target.value)} /><span>°C</span></div>
             </label>
           </div>
           <div className="ratio-banner"><span>Coffee-to-water ratio</span><strong>{ratio}</strong></div>
@@ -361,7 +500,7 @@ function BrewForm({ coffees, onSave, compact = false }) {
               ))}
             </div>
           </label>
-          <label>NOTES<textarea defaultValue="" placeholder="How did it taste? What would you change?" /></label>
+          <label>NOTES<textarea value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="How did it taste? What would you change?" /></label>
         </div>
       </section>
 
@@ -382,7 +521,7 @@ function BrewForm({ coffees, onSave, compact = false }) {
   )
 }
 
-function Journal({ sessions, coffees, onModal, setSessions }) {
+function Journal({ sessions, onModal, setSessions }) {
   const [query, setQuery] = useState('')
   const filtered = sessions.filter((session) => session.coffee.toLowerCase().includes(query.toLowerCase()) || session.method.toLowerCase().includes(query.toLower()))
   return (
@@ -408,7 +547,7 @@ function Journal({ sessions, coffees, onModal, setSessions }) {
   )
 }
 
-function Insights({ coffees, sessions, remaining, consumed }) {
+function Insights({ sessions, remaining, consumed }) {
   const methodRatings = useMemo(() => {
     const methods = {}
     sessions.forEach((session) => {
@@ -443,11 +582,11 @@ function Insights({ coffees, sessions, remaining, consumed }) {
         <section className="panel spend-panel">
           <div className="panel-header"><div><p className="panel-kicker">PURCHASES</p><h2>Monthly spend</h2></div></div>
           <div className="donut-wrap">
-            <div className="donut"><div><strong>€68</strong><span>November</span></div></div>
+            <div className="donut"><div><strong>806 kr</strong><span>November</span></div></div>
             <div className="spend-legend">
-              <div><i style={{ background: '#879b80' }} /><span>Ethiopia</span><strong>€24</strong></div>
-              <div><i style={{ background: '#c8a77b' }} /><span>Colombia</span><strong>€21</strong></div>
-              <div><i style={{ background: '#9faeaa' }} /><span>Kenya</span><strong>€27</strong></div>
+              <div><i style={{ background: '#879b80' }} /><span>Ethiopia</span><strong>269 kr</strong></div>
+              <div><i style={{ background: '#c8a77b' }} /><span>Colombia</span><strong>235 kr</strong></div>
+              <div><i style={{ background: '#9faeaa' }} /><span>Kenya</span><strong>302 kr</strong></div>
             </div>
           </div>
         </section>
@@ -456,7 +595,8 @@ function Insights({ coffees, sessions, remaining, consumed }) {
   )
 }
 
-function SettingsPage() {
+function SettingsPage({ user, onSignOut }) {
+  const accountName = user?.signInDetails?.loginId ?? user?.username ?? 'Local preview'
   return (
     <>
       <PageHeader eyebrow="Preferences" title="Settings" />
@@ -475,8 +615,8 @@ function SettingsPage() {
         </section>
         <section className="panel settings-panel">
           <h2>Account</h2>
-          <div className="account-row"><div className="avatar">AM</div><div><strong>Alex Morgan</strong><span>alex@example.com</span></div></div>
-          <button className="secondary-button">Sign out</button>
+          <div className="account-row"><div className="avatar">{accountName.slice(0, 2).toUpperCase()}</div><div><strong>{accountName}</strong><span>{user ? 'Signed in with Cognito' : 'Preview mode'}</span></div></div>
+          {onSignOut && <button className="secondary-button" onClick={onSignOut}>Sign out</button>}
         </section>
       </div>
     </>
@@ -500,7 +640,7 @@ function CoffeeModal({ onClose, onSave }) {
           <label>REGION<input value={form.region} onChange={(e) => setForm({ ...form, region: e.target.value })} placeholder="Region" /></label>
           <label>PROCESS<select value={form.process} onChange={(e) => setForm({ ...form, process: e.target.value })}><option>Washed</option><option>Natural</option><option>Honey</option></select></label>
           <label>BAG WEIGHT<div className="input-unit"><input type="number" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} /><span>g</span></div></label>
-          <label>PURCHASE PRICE<div className="input-unit"><input type="number" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} /><span>€</span></div></label>
+          <label>PURCHASE PRICE<div className="input-unit"><input type="number" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} /><span>kr</span></div></label>
         </div>
         <label>NOTES<textarea value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} placeholder="Tasting notes, farm, variety..." /></label>
         <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" type="submit"><Plus size={17} />Add coffee</button></div>
