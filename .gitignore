@@ -7,3 +7,10 @@ dist/
 .amplify
 amplify_outputs*
 amplifyconfiguration*
+
+# Android / Capacitor local build files
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+.idea/

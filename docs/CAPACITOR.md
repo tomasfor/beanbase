@@ -1,29 +1,55 @@
-# Capacitor och Android
+# Capacitor Android setup
 
-## Roll i projektet
+BeanBase packages the Vite React app as an Android app with Capacitor 8.
+`capacitor.config.ts` sets the application ID to `com.beanbase.app`, the app
+name to `BeanBase`, and uses Vite's `dist` output as the native web assets.
 
-Capacitor paketerar Vite-webbappen som Android-app. Konfigurationen finns i [`capacitor.config.ts`](../capacitor.config.ts):
+## Requirements
 
-- `appId`: `stuff.forssmark.se`
-- `appName`: `stuff`
-- `webDir`: `dist`
+- Node.js 22 or later.
+- Android Studio with the Android SDK and a compatible Android platform
+  installed.
+- A JDK supported by the installed Android Gradle Plugin (Android Studio's
+  bundled JBR is recommended).
 
-Android-projektet ligger i `android/`. Gradle anger samma application ID/namespace, `minSdkVersion` 24 och `targetSdkVersion` 36. Webbinnehållet måste byggas till `dist` för att kunna användas som Capacitors webbkälla.
+## First-time setup
 
-## App-länkar och QR-koder
+Install dependencies and generate the Android project once:
 
-Lådans QR-koder använder URL-schemat `stuff.forssmark.se://box/<id>`. Android-manifestet tar emot schemat med host `box`; `AppLinkHandler` i `src/App.jsx` fångar inkommande och start-URL:er och navigerar till motsvarande React Router-rutt.
+```sh
+npm install
+npm run android:setup
+```
 
-Om applikations-ID eller länkformat ändras ska alla berörda inställningar ändras samordnat:
+`android:setup` builds the web app and runs `cap add android`. It is only for
+initial setup; do not run it again after the `android/` project exists.
 
-1. `capacitor.config.ts`.
-2. Android `applicationId` och `namespace`.
-3. `android/app/src/main/res/values/strings.xml` och manifestets intent-filter.
-4. `src/data/boxLinks.js` och hanteringen i `src/App.jsx`.
-5. Eventuella redan tryckta QR-koder och länkarnas bakåtkompatibilitet.
+Generated Android project files under `android/` are part of the app and should
+be kept in source control. Local Gradle state, `local.properties`, and IDE
+metadata are ignored.
 
-## Byggflöde
+## Build and run
 
-Vanlig frontendbyggning är `npm run build`, som skapar `dist`. Synkronisering av uppdaterat webbbygge till Android hanteras av Capacitor CLI, men projektets `package.json` definierar inga egna `cap sync`- eller Android-release-skript. Lägg till ett tydligt teamflöde för webbbygge, native sync, signering och release i den nya appen.
+After changing the web app, run:
 
-Android-projektet är nuvarande native-plattform. Det finns inga motsvarande iOS-projektfiler i projektroten.
+```sh
+npm run cap:sync
+```
+
+This builds the Vite app and copies `dist` into the native Android project.
+Open the project in Android Studio with:
+
+```sh
+npm run android:open
+```
+
+To build and launch directly on a connected device or emulator:
+
+```sh
+npm run android:run
+```
+
+The Android SDK and JDK must be installed and discoverable by Gradle for these
+native commands. Backend provisioning is separate; configure the intended
+Amplify environment and generate `amplify_outputs.json` before building if the
+mobile app should connect to Amplify.
